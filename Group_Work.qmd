@@ -197,3 +197,1419 @@ Draft answer due Week 9.
 ### 5. Can the story be reframed as a positive one about social mobility or housing opportunity?
 
 ## References
+
+
+
+ 
+---
+
+# New Group 2's Group Project
+
+::: {.content-visible when-format="html"}
+
+```{python}
+#| label: analysis-imports
+#| include: false
+
+import re
+import subprocess
+import sys
+from importlib.util import find_spec
+from pathlib import Path
+from shutil import copyfileobj
+from tempfile import NamedTemporaryFile
+from urllib.request import urlopen
+
+import numpy as np
+import pandas as pd
+import geopandas as gpd
+import matplotlib.pyplot as plt
+from IPython.display import display
+
+if find_spec("odf") is None:
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "odfpy"])
+```
+
+```{python}
+#| label: analysis-config
+#| include: false
+
+# Project configuration
+PROJECT_DIR = Path.cwd()
+RAW_DIR = PROJECT_DIR / "data" / "raw"
+RAW_DIR.mkdir(parents=True, exist_ok=True)
+
+BASE_URL = "https://orca.casa.ucl.ac.uk/~jreades/data/"
+SNAPSHOT_DATE = pd.Timestamp("2026-09-17")
+DWELLING_STOCK_YEAR = 2025
+DWELLING_STOCK_SHEET = "LT_125_unrounded"
+
+LISTINGS_FILENAME = f"{SNAPSHOT_DATE:%Y%m%d}-London-listings.csv.gz"
+BOUNDARY_FILENAME = "London-neighbourhoods.geojson"
+
+LISTINGS_URL = BASE_URL + LISTINGS_FILENAME
+BOUNDARY_URL = BASE_URL + BOUNDARY_FILENAME
+DWELLING_STOCK_URL = ("https://assets.publishing.service.gov.uk/media/6a0dcbf65c3c79da61662e39/LiveTable125.ods")
+
+LISTINGS_PATH = RAW_DIR / LISTINGS_FILENAME
+BOUNDARY_PATH = RAW_DIR / BOUNDARY_FILENAME
+DWELLING_STOCK_PATH = RAW_DIR / "LiveTable125.ods"
+
+CRS_WGS84 = "EPSG:4326"
+CRS_BNG = "EPSG:27700"
+FORCE_DOWNLOAD = False
+```
+
+```{python}
+#| label: analysis-data-sources
+
+# Data sources
+data_sources = pd.DataFrame([{
+        "Dataset": "London Airbnb listings",
+        "Reference date": str(SNAPSHOT_DATE.date()),
+        "Provider": "Inside Airbnb / FSDS",
+        "URL": LISTINGS_URL,
+    },
+    {
+        "Dataset": "London borough boundaries",
+        "Reference date": "Not specified",
+        "Provider": "FSDS",
+        "URL": BOUNDARY_URL,
+    },
+    {
+        "Dataset": "Dwelling stock (Table 125)",
+        "Reference date": f"March {DWELLING_STOCK_YEAR}",
+        "Provider": "MHCLG",
+        "URL": DWELLING_STOCK_URL,
+    },])
+display(data_sources[["Dataset", "Reference date", "Provider"]])
+
+def download_cached(url, path, force=False):
+    # Download to a temporary file before replacing the cached file.
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_file() and path.stat().st_size > 0 and not force:
+        print(f"Using cache: {path.name}")
+        return path
+
+    temp_path = None
+    try:
+        with urlopen(url, timeout=120) as response:
+            with NamedTemporaryFile(
+                dir=path.parent, suffix=".part", delete=False
+            ) as temp:
+                temp_path = Path(temp.name)
+                copyfileobj(response, temp)
+        if temp_path.stat().st_size == 0:
+            raise ValueError("Empty download")
+        temp_path.replace(path)
+        print(f"Downloaded: {path.name}")
+        return path
+    except Exception as exc:
+        raise RuntimeError(
+            f"Could not download {url}. Check the URL or connection."
+        ) from exc
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+
+for url, path in [
+    (LISTINGS_URL, LISTINGS_PATH),
+    (BOUNDARY_URL, BOUNDARY_PATH),
+    (DWELLING_STOCK_URL, DWELLING_STOCK_PATH),
+]:
+    download_cached(url, path, force=FORCE_DOWNLOAD)
+```
+
+```{python}
+#| label: analysis-load-data
+
+# Load and validate source datasets.
+listings_raw = pd.read_csv(LISTINGS_PATH, low_memory=False, dtype={"id": "Int64", "host_id": "Int64"},)
+boundaries_raw = gpd.read_file(BOUNDARY_PATH)
+required_columns = ["id", "host_id", "room_type", "latitude", "longitude", "price", "availability_365", "number_of_reviews",
+    "number_of_reviews_ltm", "first_review", "last_review", "last_scraped", "minimum_nights", "accommodates", "estimated_occupancy_l365d",
+    "estimated_revenue_l365d",]
+optional_columns = [
+    "reviews_per_month", "maximum_nights", "host_listings_count", "host_total_listings_count", "property_type", "host_is_superhost", "bedrooms",]
+missing_required = sorted(set(required_columns) - set(listings_raw.columns))
+
+if missing_required:
+    raise ValueError(f"Missing required listing fields: {missing_required}")
+if (boundaries_raw.empty or boundaries_raw.crs is None or "neighbourhood" not in boundaries_raw.columns):
+    raise ValueError("Boundary data are empty or missing the required CRS/name field.")
+
+audit_columns = required_columns + [
+    col for col in optional_columns if col in listings_raw.columns
+]
+
+print(f"Raw listings: {len(listings_raw):,} rows, {listings_raw.shape[1]} columns")
+print(f"Boundary features: {len(boundaries_raw):,} | CRS: {boundaries_raw.crs}")
+print("Unavailable optional fields:", sorted(set(optional_columns) - set(listings_raw.columns)))
+display(listings_raw[["id", "host_id", "room_type", "price",
+                     "number_of_reviews_ltm"]].head(3))
+```
+
+```{python}
+#| label: analysis-duplicate-check
+
+# Remove exact duplicates and records without listing IDs.
+n_original = len(listings_raw)
+listings = listings_raw.drop_duplicates().copy()
+n_exact_duplicates = n_original - len(listings)
+n_missing_id = int(listings["id"].isna().sum())
+listings = listings.dropna(subset=["id"]).copy()
+conflicts = listings["id"].duplicated(keep=False)
+if conflicts.any():
+    display(listings.loc[conflicts, ["id", "host_id", "room_type"]].head(10))
+    raise ValueError("Conflicting listing IDs require manual inspection.")
+
+print("Exact duplicates removed:", n_exact_duplicates)
+print("Missing listing IDs removed:", n_missing_id)
+```
+
+```{python}
+#| label: analysis-data-types
+
+# Standardise data types and identify invalid values.
+numeric_columns = ["latitude", "longitude", "availability_365", "number_of_reviews", "number_of_reviews_ltm", "reviews_per_month", 
+    "minimum_nights", "maximum_nights", "host_listings_count", "host_total_listings_count", "bedrooms", "accommodates",
+    "estimated_occupancy_l365d", "estimated_revenue_l365d",]
+date_columns = ["first_review", "last_review", "last_scraped"]
+conversion_audit = []
+
+for col in numeric_columns + ["price"] + date_columns:
+    if col not in listings.columns:
+        continue
+    original = listings[col]
+    if col in date_columns:
+        converted = pd.to_datetime(original, errors="coerce")
+    else:
+        if col == "price":
+            original_numeric = original.astype("string").str.replace(r"[£$,]", "", regex=True).str.strip()
+        else:
+            original_numeric = original
+
+        converted = pd.to_numeric(original_numeric, errors="coerce")
+        converted = converted.where(np.isfinite(converted))
+        if col in ["availability_365", "estimated_occupancy_l365d"]:
+            converted = converted.where(converted.between(0, 365))
+        elif col not in ["latitude", "longitude"]:
+            converted = converted.where(converted.ge(0))
+
+    conversion_audit.append({"Column": col, "New missing values": int((original.notna() & converted.isna()).sum()),})
+    listings[col] = converted
+
+listings["room_type"] = (listings["room_type"].astype("string").str.strip().replace("", pd.NA))
+display(pd.DataFrame(conversion_audit))
+```
+
+```{python}
+#| label: analysis-spatial-join
+
+# Validate boundary geometries and listing coordinates.
+boundaries = boundaries_raw.to_crs(CRS_WGS84).copy()
+valid_geometry = (boundaries.geometry.notna() & ~boundaries.geometry.is_empty & boundaries.geometry.is_valid)
+if not valid_geometry.all():
+    raise ValueError(f"Invalid or empty boundary features: {(~valid_geometry).sum()}")
+valid_coords = (listings["latitude"].between(-90, 90) & listings["longitude"].between(-180, 180)).fillna(False)
+spatial_rows = listings.loc[valid_coords].copy()
+listings_gdf = gpd.GeoDataFrame(spatial_rows, geometry=gpd.points_from_xy(spatial_rows["longitude"], spatial_rows["latitude"]), crs=CRS_WGS84,)
+borough_boundaries = boundaries[["neighbourhood", boundaries.geometry.name]].rename( columns={"neighbourhood": "borough"})
+
+joined = gpd.sjoin(listings_gdf[["id", "geometry"]], borough_boundaries, how="left", predicate="intersects",)
+matched = joined.loc[joined["index_right"].notna()].copy()
+if matched["id"].duplicated().any():
+    raise ValueError("Some listings match multiple boroughs.")
+
+borough_lookup = matched.set_index("id")["borough"]
+listings["borough"] = listings["id"].map(borough_lookup)
+listings_gdf["borough"] = listings_gdf["id"].map(borough_lookup)
+listings_gdf["within_boundary"] = listings_gdf["id"].isin(matched["id"])
+
+listings_gdf = listings_gdf.to_crs(CRS_BNG)
+boundaries = boundaries.to_crs(CRS_BNG)
+```
+
+```{python}
+#| label: analysis-data-quality
+
+# Summarise data quality and missing values.
+def missing_summary(df, columns):
+    counts = df[columns].isna().sum()
+    return pd.DataFrame({"Missing": counts, "Missing (%)": (100 * counts / max(len(df), 1)).round(2),}).sort_values("Missing", ascending=False)
+
+cleaning_summary = pd.DataFrame({
+    "Metric": [
+        "Raw rows",
+        "Exact duplicates removed",
+        "Missing listing IDs removed",
+        "Retained listings",
+        "Listings with known host ID",
+        "Unique known host IDs",
+        "Listings with valid coordinates",
+        "Listings within supplied boundaries",
+        "Matched boroughs",
+    ],
+    "Count": [
+        n_original,
+        n_exact_duplicates,
+        n_missing_id,
+        len(listings),
+        listings["host_id"].notna().sum(),
+        listings["host_id"].nunique(),
+        len(listings_gdf),
+        listings_gdf["within_boundary"].sum(),
+        listings["borough"].nunique(),
+    ],})
+
+assert listings["id"].is_unique
+assert n_original == n_exact_duplicates + n_missing_id + len(listings)
+assert listings["borough"].notna().sum() == listings_gdf["within_boundary"].sum()
+display(cleaning_summary)
+display(missing_summary(listings, audit_columns))
+display(listings["room_type"].value_counts(dropna=False).rename("Listings").to_frame())
+```
+
+:::
+
+
+
+<!-- Q1. Is Airbnb ‘out of control’ in London? -->
+
+::: {.content-visible when-format="html"}
+
+```{python}
+#| label: q1-room-summary
+
+# Market size and room types
+room_summary = listings["room_type"].fillna("Unknown").value_counts().rename("Listings").to_frame()
+room_summary["Share (%)"] = (100 * room_summary["Listings"] / len(listings)).round(2)
+print(f"Observed listings: {len(listings):,}")
+print(f"Observed host accounts: {listings['host_id'].nunique():,}")
+display(room_summary)
+```
+
+:::
+
+```{python}
+#| label: fig-q1-room-types
+#| fig-cap: "London Airbnb listings by room type."
+
+ax = room_summary["Listings"].sort_values().plot.barh(figsize=(8, 3), title="London Airbnb listings by room type")
+ax.set_xlabel("Listings")
+plt.tight_layout()
+plt.show()
+```
+
+::: {.content-visible when-format="html"}
+
+```{python}
+#| label: q1-review-activity
+
+# Review recency
+review_age = (listings["last_scraped"].dt.normalize() - listings["last_review"].dt.normalize()).dt.days
+valid_review = listings["number_of_reviews"].gt(0) & review_age.ge(0) & review_age.notna()
+listings["review_age_days"] = review_age.where(valid_review)
+activity = pd.Series("Unknown / inconsistent", index=listings.index)
+activity.loc[listings["number_of_reviews"].eq(0)] = "No reviews"
+activity.loc[valid_review & review_age.gt(365)] = "Over 365 days"
+activity.loc[valid_review & review_age.between(91, 365)] = "91–365 days"
+activity.loc[valid_review & review_age.between(31, 90)] = "31–90 days"
+activity.loc[valid_review & review_age.between(0, 30)] = "0–30 days"
+listings["review_activity"] = activity
+activity_order = ["0–30 days", "31–90 days", "91–365 days", "Over 365 days", "No reviews", "Unknown / inconsistent"]
+activity_counts = pd.crosstab(listings["room_type"].fillna("Unknown"), activity).reindex(columns=activity_order, fill_value=0)
+display(activity_counts)
+print("Scrape dates:")
+display(listings["last_scraped"].dt.date.value_counts().sort_index().rename("Listings").to_frame())
+```
+
+:::
+
+```{python}
+#| label: fig-q1-review-activity
+#| fig-cap: "Review recency by Airbnb room type."
+
+(activity_counts.div(activity_counts.sum(axis=1), axis=0)*100).plot.barh(stacked=True, figsize=(10,4))
+plt.xlabel("Share of listings (%)")
+plt.legend(title="Days since last review", bbox_to_anchor=(1.02, 1), loc="upper left")
+plt.tight_layout()
+plt.show()
+```
+
+::: {.content-visible when-format="html"}
+
+```{python}
+#| label: q1-review-audit
+
+# Review data consistency
+review_audit = pd.Series({
+    "Minimum review count": listings["number_of_reviews"].min(),
+    "Listings without reviews": listings["number_of_reviews"].eq(0).sum(),
+    "Listings with one review": listings["number_of_reviews"].eq(1).sum(),
+    "Missing first review": listings["first_review"].isna().sum(),
+    "Missing last review": listings["last_review"].isna().sum(),
+    "First review after last review": (listings["first_review"] > listings["last_review"]).sum(),
+    "Last review after scrape date": (listings["last_review"] > listings["last_scraped"]).sum()
+}, name="Value")
+
+display(review_audit.to_frame())
+```
+
+```{python}
+#| label: q1-minimum-stay
+
+# Minimum stay requirements
+stay = listings["minimum_nights"].where(listings["minimum_nights"].gt(0))
+stay_order = ["1", "2–7", "8–29", "30–89", "90+"]
+stay_group = pd.cut(stay, bins=[0, 1, 7, 29, 89, np.inf], labels=stay_order)
+stay_counts = pd.crosstab(listings["room_type"].fillna("Unknown"), stay_group.astype("string").fillna("Unknown")).reindex(columns=stay_order + ["Unknown"], fill_value=0)
+
+display(stay_counts)
+
+stay_pct = stay_counts.div(stay_counts.sum(axis=1), axis=0) * 100
+```
+
+:::
+
+```{python}
+#| label: fig-q1-minimum-stay
+#| fig-cap: "Minimum stay requirements by room type."
+
+stay_pct.plot.barh(stacked=True, figsize=(9, 4))
+
+plt.xlabel("Share of listings (%)")
+plt.legend(title="Minimum nights", bbox_to_anchor=(1.02, 1), loc="upper left")
+plt.tight_layout()
+plt.show()
+```
+
+::: {.content-visible when-format="html"}
+
+```{python}
+#| label: q1-availability
+
+# Availability is not equivalent to actual occupancy.
+availability = listings.groupby("room_type", dropna=False)["availability_365"].agg(["count", "median", "mean"])
+display(availability.round(1))
+```
+
+:::
+
+```{python}
+#| label: fig-q1-availability
+#| fig-cap: "Calendar availability over the next 365 days."
+
+for room in ["Entire home/apt", "Private room"]:
+    values = listings.loc[listings["room_type"].eq(room), "availability_365"].dropna()
+    if not values.empty:
+        plt.hist(values, bins=np.linspace(0,365,26), weights=np.ones(len(values))/len(values)*100, histtype="step", linewidth=2, label=room)
+plt.xlabel("Available days in next 365 days")
+plt.ylabel("Share of room type (%)")
+plt.legend()
+plt.tight_layout()
+plt.show()
+```
+
+::: {.content-visible when-format="html"}
+
+```{python}
+#| label: q1-borough-distribution
+
+# Borough-level listing statistics
+borough_map = boundaries[["neighbourhood", "geometry"]].rename(columns={"neighbourhood": "borough"}).dissolve(by="borough")
+borough_stats = listings.groupby("borough").agg(listings=("id", "size"), entire_homes=("room_type", lambda x: x.eq("Entire home/apt").sum()))
+borough_map = borough_map.join(borough_stats)
+for col in ["listings", "entire_homes"]:
+    borough_map[col] = borough_map[col].fillna(0).astype(int)
+borough_map["area_km2"] = borough_map.area / 1e6
+borough_map["listings_per_km2"] = borough_map["listings"] / borough_map["area_km2"].where(borough_map["area_km2"].gt(0))
+borough_map["entire_share_pct"] = 100 * borough_map["entire_homes"] / borough_map["listings"].where(borough_map["listings"].gt(0))
+display(borough_map.drop(columns="geometry").sort_values("listings", ascending=False).round(2))
+print("Unmatched listings:", listings["borough"].isna().sum())
+
+# Reusable borough map function for Q1, Q3, Q4 and Q5.
+def plot_borough_map(data, column, title, legend_label, cmap="YlOrRd"):
+    fig, ax = plt.subplots(figsize=(7.5, 5.5))
+    data.plot(
+        column=column, cmap=cmap, legend=True, ax=ax,
+        edgecolor="grey", linewidth=0.4,
+        legend_kwds={"label": legend_label, "shrink": 0.8},
+        missing_kwds={"color": "lightgrey", "label": "No data"},)
+    ax.set_title(title)
+    ax.set_axis_off()
+    fig.tight_layout()
+    plt.show()
+```
+
+:::
+
+```{python}
+#| label: fig-q1-borough-listings
+#| fig-cap: "Number of Airbnb listings by London borough."
+
+plot_borough_map(borough_map, "listings", "Airbnb listings by borough", "Listing records")
+```
+
+```{python}
+#| label: fig-q1-listing-density
+#| fig-cap: "Airbnb listing density by London borough."
+
+plot_borough_map(borough_map, "listings_per_km2", "Airbnb listing density", "Listings per square kilometre")
+```
+
+::: {.content-visible when-format="html"}
+
+```{python}
+#| label: q1-spatial-concentration
+
+# Spatial concentration
+borough_ranked = borough_map.sort_values("listings", ascending=False).copy()
+concentration_summary = pd.DataFrame([{"Group": f"Top {n} boroughs", "Listings": borough_ranked.head(n)["listings"].sum(), 
+                                       "Share (%)": ( borough_ranked.head(n)["listings"].sum() / len(listings) * 100 )} for n in [3, 5, 10]])
+
+display(concentration_summary.round(2))
+```
+
+:::
+
+```{python}
+#| label: fig-q1-entire-home-share
+#| fig-cap: "Entire-home share of observed Airbnb listings by borough."
+
+plot_borough_map(borough_map, "entire_share_pct", "Entire-home share by borough", "Entire-home listings (%)")
+```
+
+::: {.content-visible when-format="html"}
+
+```{python}
+#| label: q1-dwelling-stock
+
+# Load the official unrounded dwelling stock table
+stock_raw = pd.read_excel(DWELLING_STOCK_PATH, sheet_name=DWELLING_STOCK_SHEET, header=5, engine="odf")
+
+# Standardise borough names for matching
+def normalise_borough_name(value):
+    return re.sub(r"\s+", " ", str(value).strip().lower().replace("&", "and"))
+
+borough_lookup = {normalise_borough_name(name): name for name in borough_map.index}
+
+# Identify the borough-name column
+name_scores = {col: stock_raw[col].map(normalise_borough_name).isin(borough_lookup).sum() for col in stock_raw.columns[:5]}
+name_column = max(name_scores, key=name_scores.get)
+
+# Identify the requested year, allowing for footnotes
+year_columns = [col for col in stock_raw.columns if re.match(rf"^{DWELLING_STOCK_YEAR}\b", str(col).strip())]
+if len(year_columns) != 1:
+    raise ValueError(f"Could not uniquely identify {DWELLING_STOCK_YEAR}.")
+year_column = year_columns[0]
+
+# Extract borough-level dwelling stock
+dwelling_stock = stock_raw[[name_column, year_column]].copy()
+dwelling_stock.columns = ["borough_source", "total_dwellings"]
+dwelling_stock["borough"] = (dwelling_stock["borough_source"].map(normalise_borough_name).map(borough_lookup))
+dwelling_stock = dwelling_stock.dropna(subset=["borough"])
+dwelling_stock["total_dwellings"] = pd.to_numeric(dwelling_stock["total_dwellings"], errors="coerce")
+
+# Validate dwelling stock before joining
+if dwelling_stock["borough"].duplicated().any():
+    raise ValueError("Duplicate borough names in dwelling stock.")
+dwelling_stock = dwelling_stock.set_index("borough")
+stock_lookup = dwelling_stock["total_dwellings"].reindex(borough_map.index)
+if stock_lookup.isna().any() or stock_lookup.le(0).any():
+    raise ValueError("Missing or invalid dwelling stock for some boroughs.")
+
+# Add dwelling stock to the existing spatial dataset
+borough_map["total_dwellings"] = stock_lookup
+borough_map["airbnb_per_1000_dwellings"] = (borough_map["listings"] / borough_map["total_dwellings"] * 1000)
+borough_map["entire_homes_per_1000_dwellings"] = (borough_map["entire_homes"] / borough_map["total_dwellings"] * 1000)
+borough_map["airbnb_dwelling_ratio_pct"] = (borough_map["listings"] / borough_map["total_dwellings"] * 100)
+dwelling_stock_year = DWELLING_STOCK_YEAR
+
+print("Dwelling stock sheet:", DWELLING_STOCK_SHEET)
+print("Dwelling stock year:", DWELLING_STOCK_YEAR)
+print("Matched boroughs:", stock_lookup.notna().sum())
+
+display(borough_map[[
+        "total_dwellings",
+        "listings",
+        "entire_homes",
+        "airbnb_per_1000_dwellings",
+        "entire_homes_per_1000_dwellings",
+        "airbnb_dwelling_ratio_pct"
+    ]].sort_values(
+        "airbnb_dwelling_ratio_pct",
+        ascending=False).round(2))
+```
+
+:::
+
+```{python}
+#| label: tbl-q1-city-exposure
+#| tbl-cap: "Airbnb listings relative to London's dwelling stock."
+
+# London-wide exposure, using the same matched borough denominator.
+city_dwellings = borough_map["total_dwellings"].sum()
+city_exposure = pd.Series({
+    "Dwelling stock": city_dwellings,
+    "Mapped Airbnb listings": borough_map["listings"].sum(),
+    "Mapped entire homes": borough_map["entire_homes"].sum(),
+    "All listings per 1,000 dwellings": 1000 * borough_map["listings"].sum() / city_dwellings,
+    "Entire homes per 1,000 dwellings": 1000 * borough_map["entire_homes"].sum() / city_dwellings,})
+display(city_exposure.round(2).to_frame("Value"))
+```
+
+```{python}
+#| label: fig-q1-entire-homes-dwellings
+#| fig-cap: "Entire-home Airbnb listings per 1,000 dwellings, using March 2025 dwelling stock."
+
+plot_borough_map(borough_map, "entire_homes_per_1000_dwellings", "Entire-home Airbnb listings relative to dwelling stock", "Entire-home listings per 1,000 dwellings (2025)",)
+```
+
+```{python}
+#| label: fig-q1-all-listings-dwellings
+#| fig-cap: "All Airbnb listings per 100 dwellings, using March 2025 dwelling stock."
+
+plot_borough_map(borough_map, "airbnb_dwelling_ratio_pct", "All Airbnb listings relative to dwelling stock", "Listings per 100 dwellings (2025)",)
+```
+
+::: {.content-visible when-format="html"}
+
+```{python}
+#| label: q1-estimated-occupancy
+
+# Estimate rental nights over the preceding 365 days.
+# These estimates do not represent observed bookings or confirmed legal breaches.
+entire_homes = listings.loc[listings["room_type"].eq("Entire home/apt")].copy()
+NIGHT_THRESHOLD = 90
+OCCUPANCY_CAP = 255
+review_scenarios = {"Conservative": (0.7, 3.0), "Baseline": (0.5, 5.3), "High estimate": (0.3, 5.3),}
+
+def estimate_nights(reviews, review_rate, average_stay, minimum_stay=None, cap=255):
+    # Use the assumed stay unless a valid minimum stay is higher.
+    stay = average_stay
+    if minimum_stay is not None:
+        valid_minimum = minimum_stay.where(minimum_stay.gt(0))
+        stay = valid_minimum.fillna(average_stay).clip(lower=average_stay)
+    estimated = reviews / review_rate * stay
+    return estimated if cap is None else estimated.clip(upper=cap)
+
+def exceeds_threshold(nights):
+    return nights.gt(NIGHT_THRESHOLD).where(nights.notna()).astype("boolean")
+
+def night_summary(nights):
+    flag = exceeds_threshold(nights)
+    return {"Valid estimates": int(flag.count()), "Unknown": int(flag.isna().sum()), "Above 90 nights": int(flag.sum()),
+            "Share above 90 (%)": 100 * flag.mean(),}
+
+scenario_rows = []
+for name, (rate, stay) in review_scenarios.items():
+    raw_nights = estimate_nights( entire_homes["number_of_reviews_ltm"], rate, stay, cap=None)
+    capped = raw_nights.clip(upper=OCCUPANCY_CAP)
+    scenario_rows.append({"Scenario": name, "Review rate": rate, "Average stay": stay, **night_summary(capped),
+                          "Uncapped estimates above 365": int(raw_nights.gt(365).sum()),})
+    if name == "Baseline":
+        entire_homes["estimated_nights"] = capped
+        entire_homes["over_90"] = exceeds_threshold(capped)
+
+occupancy_sensitivity = pd.DataFrame(scenario_rows).set_index("Scenario")
+display(occupancy_sensitivity.round(2))
+
+# Align baseline estimates to the unchanged listing row index.
+# Non-entire-home listings remain unknown for this specific assessment.
+listings["estimated_nights"] = entire_homes["estimated_nights"].reindex(listings.index)
+listings["over_90"] = entire_homes["over_90"].reindex(listings.index).astype("boolean")
+
+baseline_occupancy = night_summary(entire_homes["estimated_nights"])
+print("Entire-home listings:", len(entire_homes))
+print("Estimated above 90 nights:", baseline_occupancy["Above 90 nights"])
+print(f"Share among valid estimates: {baseline_occupancy['Share above 90 (%)']:.2f}%")
+```
+
+:::
+
+```{python}
+#| label: tbl-q1-occupancy-models
+#| tbl-cap: "Comparison of alternative rental activity estimation models."
+
+# Alternative model specifications
+minimum_adjusted = estimate_nights(entire_homes["number_of_reviews_ltm"], 0.5, 5.3, minimum_stay=entire_homes["minimum_nights"], cap=OCCUPANCY_CAP,)
+occupancy_models = pd.DataFrame({"Group baseline": night_summary(entire_homes["estimated_nights"]), "Minimum-stay adjustment": night_summary(minimum_adjusted), "Inside Airbnb supplied estimate": night_summary(entire_homes["estimated_occupancy_l365d"]),}).T
+display(occupancy_models.round(2))
+```
+
+```{python}
+#| label: fig-q1-above-90-nights
+#| fig-cap: "Estimated rental activity of entire-home listings under the baseline model."
+
+# Show baseline estimated status, including unknown rather than treating it as zero.
+status_counts = pd.Series({"At most 90 nights": int(entire_homes["over_90"].eq(False).sum()), "Above 90 nights": int(entire_homes["over_90"].eq(True).sum()), "Unknown": int(entire_homes["over_90"].isna().sum()),})
+ax = status_counts.plot.bar(color=["#95a5a6", "#c75b39", "#cccccc"], figsize=(7, 3.5), rot=0)
+ax.set_ylabel("Entire-home listing records")
+ax.set_ylim(0, max(status_counts.max() * 1.15, 1))
+ax.set_title("Estimated annual rental activity: baseline")
+for bars in ax.containers:
+    ax.bar_label(bars, fmt="%.0f", padding=3)
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+#| label: fig-q1-occupancy-sensitivity
+#| fig-cap: "Sensitivity of estimated rental activity to review rate and average stay assumptions."
+
+ax = occupancy_sensitivity["Share above 90 (%)"].plot.bar(color=["#7795b6", "#bd5b3e", "#7795b6"], figsize=(7, 3.5), rot=0)
+ax.set_title("Sensitivity to review rate and average stay")
+ax.set_ylabel("Entire homes above 90 nights (%)")
+ax.set_ylim(0, 100)
+for bars in ax.containers:
+    ax.bar_label(bars, fmt="%.1f%%", padding=3)
+plt.tight_layout()
+plt.show()
+```
+
+::: {.content-visible when-format="html"}
+
+```{python}
+#| label: q1-borough-occupancy
+
+# Borough-specific share and dwelling-stock exposure.
+borough_90 = entire_homes.groupby("borough").agg(total_homes=("id", "size"), valid_estimates=("over_90", "count"),
+                                                 over_90_count=("over_90", "sum"),)
+borough_90 = borough_90.reindex(borough_map.index, fill_value=0)
+borough_90["unknown_estimates"] = borough_90["total_homes"] - borough_90["valid_estimates"]
+borough_90["over_90_share"] = (100 * borough_90["over_90_count"] / borough_90["valid_estimates"].replace(0, np.nan))
+borough_90["over_90_per_1000"] = (1000 * borough_90["over_90_count"] / borough_map["total_dwellings"]).where(borough_90["valid_estimates"].gt(0))
+borough_90_map = borough_map.join(borough_90.drop(columns="total_homes"))
+display(borough_90.sort_values("over_90_per_1000", ascending=False).round(2))
+```
+
+:::
+
+```{python}
+#| label: fig-q1-borough-above-90-share
+#| fig-cap: "Estimated share of entire-home listings rented for more than 90 nights by borough."
+
+plot_borough_map(borough_90_map, "over_90_share", "Entire homes estimated to exceed 90 nights", "Share of valid entire-home estimates (%)",)
+```
+
+```{python}
+#| label: fig-q1-borough-above-90-dwellings
+#| fig-cap: "Entire-home listings estimated to exceed 90 rental nights per 1,000 dwellings."
+
+plot_borough_map(borough_90_map, "over_90_per_1000", "Estimated high-frequency listings relative to housing stock", "Above-90-night listings per 1,000 dwellings",)
+```
+
+<!-- End of Q1 -->
+
+
+<!-- Q2. How many professional landlords are there? -->
+
+::: {.content-visible when-format="html"}
+
+```{python}
+#| label: q2-host-portfolio
+
+recent_categories = ["0–30 days", "31–90 days"]
+active_year_categories = ["0–30 days", "31–90 days", "91–365 days"]
+host_base = listings.dropna(subset=["host_id"]).copy()
+host_summary = (host_base.assign(
+        is_entire_home=host_base["room_type"].eq("Entire home/apt"),
+        is_private_room=host_base["room_type"].eq("Private room"),
+        is_shared_room=host_base["room_type"].eq("Shared room"),
+        is_hotel_room=host_base["room_type"].eq("Hotel room"),
+        is_recently_reviewed=host_base["review_activity"].isin(recent_categories),
+        is_active_last_year=host_base["review_activity"].isin(active_year_categories),).groupby("host_id")
+    .agg(
+        n_listings=("id", "size"),
+        n_entire_homes=("is_entire_home", "sum"),
+        n_private_rooms=("is_private_room", "sum"),
+        n_shared_rooms=("is_shared_room", "sum"),
+        n_hotel_rooms=("is_hotel_room", "sum"),
+        n_recently_reviewed=("is_recently_reviewed", "sum"),
+        n_active_last_year=("is_active_last_year", "sum"),
+        n_boroughs=("borough", pd.Series.nunique),).reset_index())
+host_summary["entire_home_share"] = (host_summary["n_entire_homes"] / host_summary["n_listings"])
+host_summary["recent_activity_share"] = (host_summary["n_recently_reviewed"] / host_summary["n_listings"])
+host_summary["active_last_year_share"] = (host_summary["n_active_last_year"] / host_summary["n_listings"])
+
+print("Host accounts in summary:", len(host_summary))
+print("Listings covered by host summary:", int(host_summary["n_listings"].sum()))
+display(host_summary.head())
+```
+
+:::
+
+::: {.content-visible when-format="html"}
+
+```{python}
+#| label: q2-portfolio-distribution
+
+portfolio_order = ["1", "2", "3–5", "6–10", "11+"]
+host_summary["portfolio_band"] = pd.cut(
+    host_summary["n_listings"],
+    bins=[0, 1, 2, 5, 10, np.inf],
+    labels=portfolio_order,)
+portfolio_table = (
+    host_summary.groupby("portfolio_band", observed=False)
+    .agg(
+        hosts=("host_id", "size"),
+        listings=("n_listings", "sum"),
+        entire_homes=("n_entire_homes", "sum"),
+    ).reindex(portfolio_order))
+portfolio_table["Host share (%)"] = (portfolio_table["hosts"] / portfolio_table["hosts"].sum() * 100)
+portfolio_table["Listing share (%)"] = (portfolio_table["listings"] / portfolio_table["listings"].sum() * 100)
+portfolio_table["Entire-home share within band (%)"] = (portfolio_table["entire_homes"] / portfolio_table["listings"] * 100)
+
+display(portfolio_table.round(2))
+```
+
+:::
+
+```{python}
+#| label: fig-q2-listing-share
+#| fig-cap: "Share of Airbnb listings by host portfolio size."
+
+fig, ax = plt.subplots(figsize=(8, 4))
+portfolio_table["Listing share (%)"].plot.bar(ax=ax)
+ax.set_ylabel("Share of listings (%)")
+ax.set_xlabel("Host portfolio band")
+ax.set_title("Listing share by host portfolio size")
+plt.tight_layout()
+plt.show()
+```
+
+::: {.content-visible when-format="html"}
+
+```{python}
+#| label: q2-host-concentration
+
+host_ranked = host_summary.sort_values("n_listings", ascending=False).reset_index(drop=True)
+concentration_rows = []
+for pct in [1, 5, 10]:
+    n_hosts = max(int(np.ceil(len(host_ranked) * pct / 100)), 1)
+    top = host_ranked.head(n_hosts)
+    concentration_rows.append({
+            "Top host group": f"Top {pct}% of hosts",
+            "Hosts": n_hosts,
+            "Listings controlled": int(top["n_listings"].sum()),
+            "Share of listings (%)": top["n_listings"].sum() / len(listings) * 100,})
+host_concentration = pd.DataFrame(concentration_rows)
+
+display(host_concentration.round(2))
+```
+
+:::
+
+```{python}
+#| label: fig-q2-host-listing-shares
+#| fig-cap: "Host and listing shares by portfolio size."
+
+ax = portfolio_table[["Host share (%)", "Listing share (%)"]].plot.bar(figsize=(9, 4), width=0.75, rot=0)
+ax.set_ylabel("Share (%)")
+ax.set_xlabel("Host portfolio size")
+ax.set_title("Host and Listing Shares by Portfolio Size")
+ax.legend(["Share of hosts", "Share of listings"])
+
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+#| label: tbl-q2-professional-definitions
+#| tbl-cap: "Professional host estimates under alternative definitions."
+
+professional_definitions = {
+    "A: 2+ listings": ("n_listings", 2),
+    "B: 2+ entire homes": ("n_entire_homes", 2),
+    "C: 3+ entire homes": ("n_entire_homes", 3),
+    "D: 5+ entire homes": ("n_entire_homes", 5),
+    "E: 10+ entire homes": ("n_entire_homes", 10),}
+BASELINE_DEFINITION = "B: 2+ entire homes"
+
+professional_hosts = {}
+for definition, (column, threshold) in professional_definitions.items():
+    flag = f"professional_{definition[0].lower()}"
+    host_summary[flag] = host_summary[column].ge(threshold)
+    professional_hosts[definition] = set(host_summary.loc[host_summary[flag], "host_id"])
+professional_summary = pd.DataFrame([
+    {"Definition": definition, "Professional hosts": len(ids), "Share of known hosts (%)": 100 * len(ids) / len(host_summary)}
+    for definition, ids in professional_hosts.items()]).set_index("Definition")
+
+# Summarise market concentration alongside the number of qualifying accounts.
+total_entire = int(listings["room_type"].eq("Entire home/apt").sum())
+for definition, ids in professional_hosts.items():
+    selected = host_summary["host_id"].isin(ids)
+    count = int(host_summary.loc[selected, "n_entire_homes"].sum())
+    professional_summary.loc[definition, "Entire-home listings"] = count
+professional_summary["Entire-home listings"] = professional_summary["Entire-home listings"].astype(int)
+professional_summary["Share of entire homes (%)"] = (100 * professional_summary["Entire-home listings"] / total_entire)
+display(professional_summary.round(2))
+```
+
+```{python}
+#| label: fig-q2-professional-definitions
+#| fig-cap: "Number of professional host accounts under alternative definitions."
+
+ax = professional_summary["Professional hosts"].sort_values().plot.barh(figsize=(8, 4))
+ax.set_xlabel("Host accounts")
+ax.set_title("Professional host estimates under alternative definitions")
+plt.tight_layout()
+plt.show()
+```
+
+::: {.content-visible when-format="html"}
+
+```{python}
+#| label: q2-revenue-summary
+
+revenue_data = listings.loc[listings["room_type"].eq("Entire home/apt") & listings["host_id"].notna(), ["id", "host_id", "estimated_revenue_l365d"],
+    ].merge(host_summary[["host_id", "portfolio_band"]], on="host_id", how="left", validate="many_to_one",)
+revenue_data["Host group"] = np.where(revenue_data["host_id"].isin(professional_hosts[BASELINE_DEFINITION]),
+                                      "Professional (2+ entire homes)", "Other known hosts",)
+revenue_data["revenue"] = revenue_data["estimated_revenue_l365d"]
+
+def revenue_summary_by(data, group):
+    summary = data.groupby(group, observed=True)["revenue"].agg(Listings="size", Valid="count", Median="median", Q1=lambda x: x.quantile(0.25),
+                                                                Q3=lambda x: x.quantile(0.75), Estimated_total=lambda x: x.sum(min_count=1),)
+    summary["Coverage (%)"] = 100 * summary["Valid"] / summary["Listings"]
+    return summary
+
+revenue_summary = revenue_summary_by(revenue_data, "Host group")
+display(revenue_summary.round(2))
+revenue_by_band = revenue_summary_by(revenue_data, "portfolio_band")
+display(revenue_by_band.round(2))
+```
+
+:::
+
+```{python}
+#| label: fig-q2-revenue-by-portfolio
+#| fig-cap: "Median estimated annual gross revenue per entire-home listing by host portfolio size."
+
+ax = revenue_by_band["Median"].plot.bar(figsize=(7, 3.5), rot=0, color="#517a9d")
+ax.set_xlabel("Total listing portfolio size")
+ax.set_ylabel("Median estimated annual gross revenue (GBP)")
+ax.set_title("Entire-home revenue estimates by portfolio size")
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+#| label: fig-q2-revenue-coverage
+#| fig-cap: "Coverage of estimated revenue data by host group."
+
+ax = revenue_summary["Coverage (%)"].plot.barh(figsize=(7, 3.2), color="#839bb2")
+ax.set_xlabel("Entire-home listings with a revenue estimate (%)")
+ax.set_xlim(0, 100)
+ax.set_title("Revenue data coverage by host group")
+for bars in ax.containers:
+    ax.bar_label(bars, fmt="%.1f%%", padding=3)
+plt.tight_layout()
+plt.show()
+```
+
+::: {.content-visible when-format="html"}
+
+```{python}
+#| label: q2-revenue-concentration
+
+revenue_share = pd.DataFrame({"Listing share (%)": 100 * revenue_summary["Listings"] / revenue_summary["Listings"].sum(), "Estimated revenue share (known records) (%)":  100 * revenue_summary["Estimated_total"] / revenue_summary["Estimated_total"].sum(),})
+
+display(revenue_share.round(2))
+```
+
+:::
+
+```{python}
+#| label: fig-q2-revenue-share
+#| fig-cap: "Entire-home listing shares and estimated gross revenue shares among records with known revenue."
+
+ax = revenue_share.plot.barh(figsize=(8, 3.8), color=["#7397b6", "#c26c4d"])
+ax.set_xlim(0, 100)
+ax.set_xlabel("Share (%)")
+ax.set_title("Entire-home listings versus estimated revenue share")
+ax.legend(loc="lower right", fontsize=8)
+plt.tight_layout()
+plt.show()
+```
+
+::: {.content-visible when-format="html"}
+
+```{python}
+#| label: q2-host-revenue
+
+host_revenue = revenue_data.groupby(["Host group", "host_id"])["revenue"].agg(
+    Entire_homes="size", Valid="count", Annual_revenue=lambda x: x.sum(min_count=1)).reset_index()
+host_revenue["Complete"] = host_revenue["Entire_homes"].eq(host_revenue["Valid"])
+complete_host_revenue = host_revenue.loc[host_revenue["Complete"]].copy()
+host_revenue_coverage = host_revenue.groupby("Host group")["Complete"].agg(Hosts="size", Complete="sum")
+host_revenue_coverage["Complete (%)"] = 100 * host_revenue_coverage["Complete"] / host_revenue_coverage["Hosts"]
+
+display(host_revenue_coverage.round(2))
+display(complete_host_revenue.groupby("Host group")["Annual_revenue"].agg(Hosts="size", Median="median", 
+                                                                          Q1=lambda x: x.quantile(.25), Q3=lambda x: x.quantile(.75)).round(2))
+```
+
+:::
+
+```{python}
+#| label: fig-q2-host-revenue-distribution
+#| fig-cap: "Cumulative distribution of estimated annual gross revenue among host accounts with complete entire-home revenue records."
+
+fig, ax = plt.subplots(figsize=(8, 4))
+for group, data in complete_host_revenue.groupby("Host group"):
+    values = np.sort(data["Annual_revenue"].to_numpy(dtype=float))
+    if len(values):
+        ax.step(values, np.arange(1, len(values)+1)/len(values)*100, where="post", label=group)
+ax.set_xscale("symlog", linthresh=1000)
+max_revenue = complete_host_revenue["Annual_revenue"].max()
+ticks = [x for x in [0, 1000, 10000, 100000, 1000000, 10000000] if x <= max_revenue]
+ax.set_xticks(ticks, labels=[f"{x:,}" for x in ticks])
+ax.set_xlabel("Estimated yearly gross revenue from entire homes (GBP; symlog scale)")
+ax.set_ylabel("Cumulative share of complete host accounts (%)")
+ax.set_title("Estimated host revenue distribution (complete records only)")
+ax.legend(fontsize=8)
+fig.tight_layout()
+plt.show()
+```
+
+<!-- End of Q2 -->
+
+
+<!-- Q3. How many properties would be affected by the opposition's proposal? -->
+
+::: {.content-visible when-format="html"}
+
+```{python}
+#| label: q3-policy-scenarios
+
+policy_listings = listings.copy()
+policy_listings["is_entire_home"] = policy_listings["room_type"].eq("Entire home/apt").fillna(False)
+policy_listings["known_host"] = policy_listings["host_id"].notna()
+policy_scopes = {}
+for definition, ids in professional_hosts.items():
+    eligible = policy_listings["host_id"].isin(ids)
+    policy_scopes[(definition, "All listings")] = eligible
+    policy_scopes[(definition, "Entire homes only")] = eligible & policy_listings["is_entire_home"]
+BASELINE_SCOPE = "Entire homes only"
+baseline_mask = policy_scopes[(BASELINE_DEFINITION, BASELINE_SCOPE)]
+affected_listings = policy_listings.loc[baseline_mask].copy()
+
+print("Baseline:", BASELINE_DEFINITION, "|", BASELINE_SCOPE)
+print("Listings with unknown host (eligibility unknown):", (~policy_listings["known_host"]).sum())
+```
+
+:::
+
+```{python}
+#| label: tbl-q3-policy-coverage
+#| tbl-cap: "Estimated policy coverage under alternative professional host definitions."
+
+n_all = len(policy_listings)
+n_entire = int(policy_listings["is_entire_home"].sum())
+scenario_rows = []
+for definition, ids in professional_hosts.items():
+    broad = int(policy_scopes[(definition, "All listings")].sum())
+    narrow = int(policy_scopes[(definition, "Entire homes only")].sum())
+    scenario_rows.append({
+        "Definition": definition,
+        "Hosts": len(ids),
+        "All associated listings": broad,
+        "Entire homes": narrow,
+        "All listings covered (%)": 100 * broad / n_all,
+        "Entire-home market covered (%)": 100 * narrow / n_entire if n_entire else np.nan,})
+policy_summary = pd.DataFrame(scenario_rows).set_index("Definition")
+
+display(policy_summary.round(2))
+```
+
+```{python}
+#| label: fig-q3-policy-coverage
+#| fig-cap: "Potentially affected Airbnb listings under alternative professional host definitions and policy scopes."
+
+ax = policy_summary[["All associated listings", "Entire homes"]].plot.barh(figsize=(9, 5))
+ax.invert_yaxis()
+ax.set_xlabel("Potentially affected listing records")
+ax.set_title("Policy coverage under alternative host definitions")
+plt.tight_layout()
+plt.show()
+```
+
+::: {.content-visible when-format="html"}
+
+```{python}
+#| label: q3-policy-efficiency
+
+policy_efficiency = pd.DataFrame({"Share of host accounts (%)": professional_summary["Share of known hosts (%)"], "Share of entire homes (%)": policy_summary["Entire-home market covered (%)"]})
+
+display(policy_efficiency.round(2))
+```
+
+:::
+
+```{python}
+#| label: fig-q3-policy-efficiency
+#| fig-cap: "Share of host accounts targeted versus share of entire-home listings covered."
+
+ax = policy_efficiency.plot.barh(figsize=(9, 4.5))
+ax.invert_yaxis()
+ax.set_xlabel("Share (%)")
+ax.set_title("Host Coverage versus Entire-home Coverage")
+ax.legend(loc="lower right")
+
+plt.tight_layout()
+plt.show()
+```
+
+::: {.content-visible when-format="html"}
+
+```{python}
+#| label: q3-review-activity
+
+entire_known = policy_listings.loc[policy_listings["is_entire_home"] & policy_listings["known_host"]].copy()
+entire_known["Policy group"] = np.where(baseline_mask.loc[entire_known.index], "Affected", "Other entire homes")
+activity_order = ["0–30 days", "31–90 days", "91–365 days", "Over 365 days", "No reviews", "Unknown / inconsistent"]
+activity_table = pd.crosstab(entire_known["Policy group"], entire_known["review_activity"].fillna("Unknown / inconsistent")).reindex(columns=activity_order, fill_value=0)
+activity_pct = activity_table.div(activity_table.sum(axis=1).replace(0, np.nan), axis=0) * 100
+
+display(activity_table)
+display(activity_pct.round(2))
+```
+
+:::
+
+```{python}
+#| label: fig-q3-review-activity
+#| fig-cap: "Review recency among affected and other entire-home listings."
+
+ax = activity_pct.plot.barh(stacked=True, figsize=(9, 3.5))
+ax.set_xlabel("Share of listings (%)")
+ax.set_title("Review recency among entire homes")
+ax.legend(title="Days since last review", bbox_to_anchor=(1.02, 1), loc="upper left")
+plt.tight_layout()
+plt.show()
+```
+
+::: {.content-visible when-format="html"}
+
+```{python}
+#| label: q3-activity-characteristics
+
+activity_characteristics = entire_known.groupby("Policy group").agg(listings=("id", "size"), valid_availability=("availability_365", "count"),
+    median_availability=("availability_365", "median"), valid_minimum_nights=("minimum_nights", "count"),
+    median_minimum_nights=("minimum_nights", "median"),)
+
+display(activity_characteristics)
+```
+
+:::
+
+```{python}
+#| label: tbl-q3-above-90-nights
+#| tbl-cap: "Estimated rental activity exceeding 90 nights among affected and other entire-home listings."
+
+# Link estimated booking intensity to policy coverage.
+policy_90 = entire_known.groupby("Policy group")["over_90"].agg(Listings="size", Valid="count", Above_90="sum")
+policy_90["Unknown"] = policy_90["Listings"] - policy_90["Valid"]
+policy_90["Share above 90 (%)"] = 100 * policy_90["Above_90"] / policy_90["Valid"].replace(0, np.nan)
+
+display(policy_90.round(2))
+```
+
+```{python}
+#| label: fig-q3-above-90-nights
+#| fig-cap: "Estimated share of entire-home listings exceeding 90 rental nights by policy group."
+
+ax = policy_90["Share above 90 (%)"].plot.barh(figsize=(7, 3.5), color=["#c26c4d", "#7397b6"])
+ax.set_xlabel("Share of valid entire-home estimates (%)")
+ax.set_xlim(0, 100)
+ax.set_title("Estimated rental activity beyond 90 nights by policy group")
+for bars in ax.containers:
+    ax.bar_label(bars, fmt="%.1f%%", padding=3)
+plt.tight_layout()
+plt.show()
+```
+
+::: {.content-visible when-format="html"}
+
+```{python}
+#| label: q3-spatial-distribution
+
+policy_map = borough_map.copy()
+policy_map["affected_listings"] = affected_listings.groupby("borough").size().reindex(policy_map.index, fill_value=0)
+policy_map["affected_share_pct"] = 100 * policy_map["affected_listings"] / policy_map["listings"].where(policy_map["listings"].gt(0))
+policy_map["affected_dwelling_ratio_pct"] = 100 * policy_map["affected_listings"] / policy_map["total_dwellings"].where(policy_map["total_dwellings"].gt(0))
+policy_map["affected_entire_share_pct"] = (100 * policy_map["affected_listings"] / policy_map["entire_homes"].replace(0, np.nan))
+
+print("Baseline affected listings:", len(affected_listings))
+print("Affected listings without a mapped borough:", (~affected_listings["borough"].isin(policy_map.index)).sum())
+assert policy_map["affected_listings"].sum() + (~affected_listings["borough"].isin(policy_map.index)).sum() == len(affected_listings)
+display(policy_map[["affected_listings", "listings", "total_dwellings", "affected_share_pct", "affected_entire_share_pct", "affected_dwelling_ratio_pct"]].sort_values("affected_listings", ascending=False).round(2))
+
+# Top-three boroughs' share of the London baseline total.
+top3_affected = policy_map.nlargest(3, "affected_listings")["affected_listings"]
+display(top3_affected.to_frame("Affected listing records"))
+print(f"Top three: {top3_affected.sum():,} ({100*top3_affected.sum()/len(affected_listings):.2f}% of baseline listings)")
+```
+
+:::
+
+```{python}
+#| label: fig-q3-affected-listings
+#| fig-cap: "Number of potentially affected entire-home listings by London borough."
+
+plot_borough_map(policy_map, "affected_listings", "Potentially affected entire homes", "Listing records")
+```
+
+```{python}
+#| label: fig-q3-affected-listing-share
+#| fig-cap: "Potentially affected entire homes as a share of all local Airbnb listings."
+
+plot_borough_map(policy_map, "affected_share_pct", "Affected entire homes relative to all local Airbnb listings", "Share of all local listings (%)")
+```
+
+```{python}
+#| label: fig-q3-affected-entire-home-share
+#| fig-cap: "Potentially affected entire homes as a share of local entire-home listings."
+
+plot_borough_map(policy_map, "affected_entire_share_pct", "Affected entire homes relative to local entire homes", "Share of local entire homes (%)")
+```
+
+```{python}
+#| label: fig-q3-affected-dwelling-share
+#| fig-cap: "Potentially affected entire-home listings per 100 dwellings, using March 2025 dwelling stock."
+
+plot_borough_map(policy_map, "affected_dwelling_ratio_pct", "Affected entire homes relative to dwelling stock", "Listings per 100 dwellings (2025)")
+```
+
+<!-- End of Q3 -->
+
+
+<!-- Q4. What are the likely pros and cons of the opposition's proposal? -->
+
+::: {.content-visible when-format="html"}
+
+```{python}
+#| label: q4-targeting
+
+targeting = professional_summary[["Share of known hosts (%)"]].join(policy_summary[["Entire-home market covered (%)"]], validate="one_to_one")
+
+display(targeting.round(2))
+```
+
+:::
+
+```{python}
+#| label: fig-q4-targeting
+#| fig-cap: "Trade-off between the share of host accounts targeted and entire-home listings covered."
+
+ax = targeting.plot.barh(figsize=(9, 4.5))
+ax.invert_yaxis()
+ax.set_xlabel("Share (%)")
+ax.set_title("Host coverage versus entire-home coverage")
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+#| label: tbl-q4-housing-scenarios
+#| tbl-cap: "Illustrative housing supply scenarios under alternative conversion assumptions."
+
+housing_scenarios = pd.DataFrame({"Assumed conversion (%)": [5, 10, 20, 50]})
+assert BASELINE_SCOPE == "Entire homes only", "Housing scenarios require an entire-home scope."
+housing_scenarios["Listing-equivalents"] = (len(affected_listings) * housing_scenarios["Assumed conversion (%)"] / 100).round().astype(int)
+housing_scenarios["Listing-equivalents per 100 dwellings"] = (100 * housing_scenarios["Listing-equivalents"] / borough_map["total_dwellings"].sum())
+
+display(housing_scenarios.round(3))
+```
+
+```{python}
+#| label: fig-q4-housing-scenarios
+#| fig-cap: "Illustrative listing-equivalents potentially transitioning to residential use under hypothetical conversion rates."
+
+ax = housing_scenarios.set_index("Assumed conversion (%)")["Listing-equivalents"].plot.bar(rot=0, figsize=(7, 4))
+ax.set_ylabel("Illustrative listing-equivalents")
+ax.set_title("Hypothetical residential-use transitions")
+plt.tight_layout()
+plt.show()
+```
+
+::: {.content-visible when-format="html"}
+
+```{python}
+#| label: q4-geographic-accommodation-exposure
+
+borough_tradeoffs = policy_map[["affected_listings", "affected_share_pct", "affected_dwelling_ratio_pct"]].copy()
+borough_tradeoffs["20% conversion: listing-equivalents"] = borough_tradeoffs["affected_listings"] * 0.20
+borough_tradeoffs["20% conversion: per 100 dwellings"] = borough_tradeoffs["affected_dwelling_ratio_pct"] * 0.20
+
+display(borough_tradeoffs.sort_values("affected_dwelling_ratio_pct", ascending=False).round(3))
+
+scope_comparison = []
+for scope in ["All listings", "Entire homes only"]:
+    subset = policy_listings.loc[policy_scopes[(BASELINE_DEFINITION, scope)]]
+    capacity = pd.to_numeric(subset["accommodates"], errors="coerce") if "accommodates" in subset else pd.Series(np.nan, index=subset.index)
+    capacity = capacity.where(capacity.gt(0))
+    scope_comparison.append({"Scope": scope, "Listings": len(subset), "Non-entire listings": int((~subset["is_entire_home"]).sum()),
+                             "Valid capacity records": int(capacity.count()), "Advertised guest capacity (known records)": capacity.sum(min_count=1)})
+    
+display(pd.DataFrame(scope_comparison).set_index("Scope"))
+```
+
+:::
+
+```{python}
+#| label: tbl-q4-economic-exposure
+#| tbl-cap: "Estimated gross revenue and rental activity among affected and other entire-home listings."
+
+economic_exposure = entire_known.groupby("Policy group")["estimated_revenue_l365d"].agg(Listings="size", Valid_revenue="count", 
+                                                    Median_estimated_revenue="median", Estimated_revenue_total=lambda x: x.sum(min_count=1),)
+economic_exposure["Coverage (%)"] = 100 * economic_exposure["Valid_revenue"] / economic_exposure["Listings"]
+economic_exposure = economic_exposure.join(policy_90[["Share above 90 (%)"]])
+display(economic_exposure.round(2))
+```
+
+<!-- End of Q4 -->
+
+
+<!-- Q5. Can the story be reframed as a positive one about social mobility or housing opportunity? -->
+
+```{python}
+#| label: tbl-q5-host-groups
+#| tbl-cap: "Distribution of observed Airbnb listings and host accounts by hosting group."
+
+q5_data = listings.merge(host_summary[["host_id", "n_listings"]], on="host_id", how="left", validate="many_to_one")
+q5_data["Host group"] = "Other known hosts"
+q5_data.loc[q5_data["n_listings"].isna(), "Host group"] = "Unknown host"
+single = q5_data["n_listings"].eq(1)
+q5_data.loc[single, "Host group"] = "Single listing: other type"
+q5_data.loc[single & q5_data["room_type"].eq("Private room"), "Host group"] = "Single listing: private room"
+q5_data.loc[single & q5_data["room_type"].eq("Entire home/apt"), "Host group"] = "Single listing: entire home"
+q5_groups = q5_data.groupby("Host group").agg(Listings=("id", "size"), Hosts=("host_id", "nunique"))
+q5_groups["Share of observed listings (%)"] = 100 * q5_groups["Listings"] / len(q5_data)
+
+display(q5_groups.round(2))
+
+small_rooms = q5_data.loc[q5_data["Host group"].eq("Single listing: private room")].copy()
+small_room_map = borough_map.copy()
+small_room_map["small_private_rooms"] = small_rooms.groupby("borough").size().reindex(small_room_map.index, fill_value=0)
+small_room_map["small_private_room_share"] = 100 * small_room_map["small_private_rooms"] / small_room_map["listings"].where(small_room_map["listings"].gt(0))
+```
+
+```{python}
+#| label: fig-q5-small-private-rooms
+#| fig-cap: "Single-listing private-room hosts as a share of observed Airbnb listings by borough."
+
+fig, ax = plt.subplots(figsize=(8, 6))
+small_room_map.plot(column="small_private_room_share", cmap="YlGnBu", legend=True, legend_kwds={"label": "Share of local observed listings (%)"}, edgecolor="grey", linewidth=0.4, ax=ax)
+ax.set_title("Single-listing private-room hosts: local listing share")
+ax.set_axis_off()
+plt.tight_layout()
+plt.show()
+```
+
+::: {.content-visible when-format="html"}
+
+```{python}
+#| label: q5-price-summary
+
+q5_data["valid_price"] = q5_data["price"].where(q5_data["price"].gt(0) & np.isfinite(q5_data["price"]))
+price_summary = q5_data.groupby("Host group").agg(Listings=("id", "size"), Valid_prices=("valid_price", "count"), Median_price=("valid_price", "median"),
+    Q1_price=("valid_price", lambda x: x.quantile(0.25)), Q3_price=("valid_price", lambda x: x.quantile(0.75)))
+price_summary["Missing or invalid (%)"] = 100 * (1 - price_summary["Valid_prices"] / price_summary["Listings"])
+display(price_summary.round(2))
+```
+
+:::
+
+```{python}
+#| label: fig-q5-price-coverage
+#| fig-cap: "Share of listings with missing or invalid price data by host group."
+
+ax = price_summary["Missing or invalid (%)"].plot.barh(figsize=(8, 4))
+ax.set_xlabel("Share of records (%)")
+ax.set_title("Price data gaps by host group")
+plt.tight_layout()
+plt.show()
+```
+
+::: {.content-visible when-format="html"}
+
+```{python}
+#| label: q5-private-room-prices
+
+# Compare prices within private rooms to reduce room-type confounding.
+private_prices = q5_data.loc[q5_data["room_type"].eq("Private room") & q5_data["n_listings"].notna()].copy()
+private_prices["Portfolio"] = np.where(private_prices["n_listings"].eq(1), "Single listing", "Multiple listings")
+display(private_prices.groupby("Portfolio")["valid_price"].agg(["size", "count", "median", lambda x: x.quantile(.25), lambda x: x.quantile(.75)]).rename(columns={"size":"Listings", "count":"Valid prices", "<lambda_0>":"Q1", "<lambda_1>":"Q3"}).round(2))
+```
+
+:::
+
+::: {.content-visible when-format="html"}
+
+```{python}
+#| label: q5-revenue-scenarios
+
+small_prices = q5_data.loc[q5_data["Host group"].eq("Single listing: private room"), "valid_price"].dropna()
+
+print("Small-scale private-room listings:", len(small_rooms))
+print("Listings with valid prices:", len(small_prices))
+
+nightly_quantiles = small_prices.quantile([0.25, 0.5, 0.75])
+revenue_scenarios = pd.DataFrame([
+    {"Assumed booked nights per year": nights, "25th percentile price": nights * nightly_quantiles.loc[0.25], "Median price": nights * nightly_quantiles.loc[0.5],
+     "75th percentile price": nights * nightly_quantiles.loc[0.75]} for nights in [15, 30, 60, 90]]).set_index("Assumed booked nights per year")
+
+display(revenue_scenarios.round(0))
+```
+
+:::
+
+```{python}
+#| label: fig-q5-revenue-scenarios
+#| fig-cap: "Illustrative annual gross revenue from small-scale private-room hosting under alternative assumptions about booked nights and nightly prices."
+
+ax = revenue_scenarios.plot(marker="o", figsize=(8, 4))
+ax.set_ylabel("Illustrative annual gross revenue (GBP)")
+ax.set_title("Private-room hosting: hypothetical revenue scenarios")
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+#| label: tbl-q5-estimated-revenue
+#| tbl-cap: "Estimated annual gross revenue and data coverage for single-listing private rooms."
+
+small_room_revenue = small_rooms["estimated_revenue_l365d"].dropna()
+small_room_revenue_summary = pd.Series({"Single-listing private rooms": len(small_rooms), "Valid revenue estimates": len(small_room_revenue),
+                                        "Coverage (%)": 100 * len(small_room_revenue) / len(small_rooms), 
+                                        "Estimated zero revenue": int(small_room_revenue.eq(0).sum()), 
+                                        "25th percentile (GBP)": small_room_revenue.quantile(.25),
+                                        "Median (GBP)": small_room_revenue.median(), "75th percentile (GBP)": small_room_revenue.quantile(.75),})
+display(small_room_revenue_summary.round(2).to_frame("Value"))
+```
+
+```{python}
+#| label: fig-q5-estimated-revenue
+#| fig-cap: "Cumulative distribution of estimated annual gross revenue for single-listing private rooms with valid revenue estimates."
+
+fig, ax = plt.subplots(figsize=(7.5, 4))
+values = np.sort(small_room_revenue.to_numpy(dtype=float))
+if len(values):
+    ax.step(values, np.arange(1, len(values)+1)/len(values)*100, where="post", color="#517a9d")
+ax.set_xscale("symlog", linthresh=1000)
+max_revenue = small_room_revenue.max()
+ticks = [x for x in [0, 1000, 10000, 100000, 1000000] if x <= max_revenue]
+
+ax.set_xticks(ticks, labels=[f"{x:,}" for x in ticks])
+ax.set_xlabel("Estimated annual gross revenue (GBP; symlog scale)")
+ax.set_ylabel("Cumulative share of valid records (%)")
+ax.set_title("Estimated revenue: single-listing private rooms")
+fig.tight_layout()
+plt.show()
+```
+
+<!-- End of Q5 -->
