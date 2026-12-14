@@ -53,7 +53,7 @@ We, New Group 2, pledge our honour that the work presented in this assessment is
 
 Date: 13/12/2026
 
-Student Numbers: 
+Student Numbers: 26065200, 
 
 ## Priorities for Feedback
 
@@ -111,6 +111,13 @@ BOUNDARY_FILENAME = "London-neighbourhoods.geojson"
 LISTINGS_URL = BASE_URL + LISTINGS_FILENAME
 BOUNDARY_URL = BASE_URL + BOUNDARY_FILENAME
 DWELLING_STOCK_URL = ("https://assets.publishing.service.gov.uk/media/6a0dcbf65c3c79da61662e39/LiveTable125.ods")
+
+# Remote citation resources
+BIB_URL = "https://raw.githubusercontent.com/djhbr/CASA0013/dea297357295f5c2c62be090129c8c4c3740ce57/bio.bib"
+CSL_URL = "https://raw.githubusercontent.com/djhbr/CASA0013/dea297357295f5c2c62be090129c8c4c3740ce57/harvard-cite-them-right.csl"
+
+BIB_PATH = PROJECT_DIR / "bio.bib"
+CSL_PATH = PROJECT_DIR / "harvard-cite-them-right.csl"
 
 # Local cache paths
 LISTINGS_PATH = RAW_DIR / LISTINGS_FILENAME
@@ -177,6 +184,10 @@ def download_cached(url, path, force=False):
 # Retrieve all three required datasets
 for url, path in [(LISTINGS_URL, LISTINGS_PATH), (BOUNDARY_URL, BOUNDARY_PATH), (DWELLING_STOCK_URL, DWELLING_STOCK_PATH),]:
     download_cached(url, path, force=FORCE_DOWNLOAD)
+
+# Retrieve citation resources if missing locally
+download_cached(BIB_URL, BIB_PATH)
+download_cached(CSL_URL, CSL_PATH)
 ```
 
 ```{python}
@@ -1660,3 +1671,5 @@ Residents can earn extra income by sharing a room in the home they live in, whil
 
 ## References
 
+::: {#refs}
+:::
