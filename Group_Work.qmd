@@ -51,9 +51,11 @@ jupyter:
 
 We, New Group 2, pledge our honour that the work presented in this assessment is our own. Where information has been derived from other sources, we confirm that this has been indicated in the work. Where a Large Language Model such as ChatGPT has been used we confirm that we have made its contribution to the final submission clear.
 
+ChatGPT and Claude were used in this group work in an assistive capacity to provide feedback on the clarity and grammar of text drafted by the group, assist in identifying relevant literature, and review and troubleshoot code written by group members. All cited sources were independently read and verified by the group. The group reviewed and understood the suggested code changes and is able to explain the resulting code. The final analysis, arguments, and writing are the group's own work.
+
 Date: 13/12/2026
 
-Student Numbers: 26065200, 
+Student Numbers: 26065200, 26082536, 26112878
 
 ## Priorities for Feedback
 
